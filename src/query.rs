@@ -18,9 +18,10 @@ static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 /// page doesn't dump it into the logs.
 const MAX_ERROR_BODY_LEN: usize = 1024;
 
-/// The longest `Retry-After` worth waiting out. A server asking for more won't
-/// be ready within a request's useful life — a Lambda's timeout, a person at a
-/// prompt — so the error is returned rather than slept on.
+/// The most time [`send`] spends waiting, across all its retries, once a server
+/// sends `Retry-After`. A server asking for more won't be ready within a
+/// request's useful life — a Lambda's timeout, a person at a prompt — so the
+/// error is returned rather than slept on.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 /// Returns a shared singleton [`reqwest::Client`] configured for API requests.
@@ -145,14 +146,18 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 /// The wait before the next attempt: the backoff's, stretched to the server's
 /// `Retry-After` when it asked for longer, or `None` to stop — when the backoff
-/// is exhausted, or when the server asked for longer than [`MAX_RETRY_AFTER`].
-fn next_delay(error: &QueryError, backoff: Option<Duration>) -> Option<Duration> {
+/// is exhausted, or when the wait would take the total already `waited` past
+/// [`MAX_RETRY_AFTER`]. The budget is cumulative because each retry can be
+/// answered with another `Retry-After`.
+fn next_delay(error: &QueryError, backoff: Option<Duration>, waited: Duration) -> Option<Duration> {
     let backoff = backoff?;
 
     match error.retry_after() {
         None => Some(backoff),
-        Some(wait) if wait > MAX_RETRY_AFTER => None,
-        Some(wait) => Some(wait.max(backoff)),
+        Some(wait) => {
+            let delay = wait.max(backoff);
+            (waited + delay <= MAX_RETRY_AFTER).then_some(delay)
+        }
     }
 }
 
@@ -214,9 +219,9 @@ fn is_idempotent(method: &Method) -> bool {
 ///
 /// Retries up to 3 times with 100ms base delay, 2s max delay, and jitter, and
 /// cover transport errors and transient HTTP responses (5xx, 429). A
-/// `Retry-After` in seconds stretches the wait to match, up to 10s; a server
-/// asking for longer gets its error returned instead. Other non-2xx responses
-/// are returned immediately. Either way the error carries the response body,
+/// `Retry-After` in seconds stretches the wait to match, up to 10s across all
+/// retries; a server asking for longer gets its error returned instead. Other
+/// non-2xx responses are returned immediately. Either way the error carries the response body,
 /// truncated to a bounded length.
 ///
 /// A request is sent exactly once, with no retry, when either:
@@ -241,6 +246,7 @@ pub async fn send(request: RequestBuilder) -> Result<Response> {
         return Ok(send_once(request).await?);
     }
 
+    let mut waited = Duration::ZERO;
     let response = (|| async {
         let attempt = request
             .try_clone()
@@ -249,7 +255,11 @@ pub async fn send(request: RequestBuilder) -> Result<Response> {
     })
     .retry(backoff())
     .when(QueryError::is_transient)
-    .adjust(next_delay)
+    .adjust(|error, backoff| {
+        let delay = next_delay(error, backoff, waited)?;
+        waited += delay;
+        Some(delay)
+    })
     .await?;
 
     Ok(response)
@@ -505,7 +515,10 @@ mod tests {
     fn test_next_delay_keeps_the_backoff_without_retry_after() {
         let backoff = Some(Duration::from_millis(100));
 
-        assert_eq!(next_delay(&transient_after(None), backoff), backoff);
+        assert_eq!(
+            next_delay(&transient_after(None), backoff, Duration::ZERO),
+            backoff
+        );
     }
 
     #[test]
@@ -513,6 +526,7 @@ mod tests {
         let delay = next_delay(
             &transient_after(Some(Duration::from_secs(3))),
             Some(Duration::from_millis(100)),
+            Duration::ZERO,
         );
 
         assert_eq!(delay, Some(Duration::from_secs(3)));
@@ -523,7 +537,11 @@ mod tests {
         let backoff = Some(Duration::from_secs(1));
 
         assert_eq!(
-            next_delay(&transient_after(Some(Duration::ZERO)), backoff),
+            next_delay(
+                &transient_after(Some(Duration::ZERO)),
+                backoff,
+                Duration::ZERO
+            ),
             backoff
         );
     }
@@ -531,9 +549,37 @@ mod tests {
     #[test]
     fn test_next_delay_stops_when_the_backoff_is_exhausted() {
         assert_eq!(
-            next_delay(&transient_after(Some(Duration::from_secs(1))), None),
+            next_delay(
+                &transient_after(Some(Duration::from_secs(1))),
+                None,
+                Duration::ZERO
+            ),
             None
         );
+    }
+
+    #[test]
+    fn test_next_delay_stops_when_retry_after_exceeds_the_budget() {
+        assert_eq!(
+            next_delay(
+                &transient_after(Some(Duration::from_secs(120))),
+                Some(Duration::from_millis(100)),
+                Duration::ZERO,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_next_delay_counts_earlier_waits_against_the_budget() {
+        let error = transient_after(Some(Duration::from_secs(6)));
+        let backoff = Some(Duration::from_millis(100));
+
+        assert_eq!(
+            next_delay(&error, backoff, Duration::ZERO),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(next_delay(&error, backoff, Duration::from_secs(6)), None);
     }
 
     #[test]

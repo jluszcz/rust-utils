@@ -23,7 +23,7 @@ use tracing_subscriber::EnvFilter;
 /// `level` lets Lambda filter them; otherwise they are plain text. Either way
 /// the level applies to `app_name`, `calling_module`, and this crate, with
 /// everything else capped at `Warn`, as with `set_up_logger`. `RUST_LOG`, if
-/// set, replaces that filter entirely.
+/// set and non-empty, replaces that filter entirely.
 ///
 /// # Errors
 ///
@@ -49,8 +49,8 @@ where
 }
 
 fn init_logging(app_name: &str, calling_module: &str, verbosity: Verbosity) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(filter_directives(app_name, calling_module, verbosity)));
+    let filter = env_filter(env::var("RUST_LOG").ok().as_deref())
+        .unwrap_or_else(|| EnvFilter::new(filter_directives(app_name, calling_module, verbosity)));
 
     // CloudWatch stamps every line itself.
     let builder = tracing_subscriber::fmt()
@@ -64,6 +64,14 @@ fn init_logging(app_name: &str, calling_module: &str, verbosity: Verbosity) {
     } else {
         builder.try_init()
     };
+}
+
+/// The filter `RUST_LOG` asks for, if it names any directives. An empty value
+/// parses to a filter that enables nothing, which would silence the function.
+fn env_filter(rust_log: Option<&str>) -> Option<EnvFilter> {
+    let rust_log = rust_log.filter(|v| !v.trim().is_empty())?;
+
+    EnvFilter::try_new(rust_log).ok()
 }
 
 fn is_json(log_format: Option<&str>) -> bool {
@@ -145,6 +153,14 @@ mod tests {
         let directives = filter_directives("app", "lambda", Verbosity::Debug);
 
         assert!(EnvFilter::try_new(&directives).is_ok(), "{directives}");
+    }
+
+    #[test]
+    fn test_empty_rust_log_falls_back_to_the_default_filter() {
+        assert!(env_filter(None).is_none());
+        assert!(env_filter(Some("")).is_none());
+        assert!(env_filter(Some("  ")).is_none());
+        assert!(env_filter(Some("debug")).is_some());
     }
 
     #[test]
