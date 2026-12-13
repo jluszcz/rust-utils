@@ -14,13 +14,11 @@ Configures structured logging via `fern` with UTC timestamps in the format `YYYY
 
 `Verbosity` converts from `bool` (false → Info, true → Debug) or `u8` (0 → Info, 1 → Debug, 2+ → Trace).
 
-### Lambda initialization (`lambda::init`)
-
-Thin entry-point helper that calls `set_up_logger`. Accepts `impl Into<Verbosity>`, so callers can pass a `bool`, a `u8`, or a `Verbosity` directly.
-
 ### Lambda entry point (`lambda::run`) — feature `lambda`
 
-Replaces the `main` each Lambda binary writes by hand: installs the `rustls` crypto provider, sets up logging once at cold start, and serves the handler until the runtime shuts down. The handler is any `Fn(LambdaEvent<T>) -> Future<Output = Result<R, lambda_runtime::Error>>` with `T: DeserializeOwned` and `R: Serialize`.
+Replaces the `main` each Lambda binary writes by hand: installs the `rustls` crypto provider, sets up logging once at cold start, and serves the handler until the runtime shuts down. The handler is any `Fn(LambdaEvent<T>) -> Future<Output = Result<R, lambda_runtime::Error>>` with `T: DeserializeOwned` and `R: Serialize`, including a closure that borrows state built once in `main` (`|event| handler(&state, event)`).
+
+Logging goes through `tracing` instead of `set_up_logger`, so each line carries the invocation's `requestId`; `log` records are forwarded into it, so application code keeps using `log`. Lines are JSON (with top-level `level` and `message`, which Lambda's log-level filtering reads) when the function's log format is JSON, and plain text otherwise. Levels follow `set_up_logger`: the app at the given verbosity, dependencies at `Warn`. `RUST_LOG` replaces that filter.
 
 ```rust,ignore
 #[tokio::main]
@@ -42,7 +40,7 @@ Returns a shared singleton `reqwest::Client` configured with:
 
 ### Request with retry (`query::send`) — feature `query`
 
-Sends any `reqwest::RequestBuilder`, retrying with exponential backoff where that is safe (up to 3 attempts, 100ms base delay, 2s max, with jitter). Retries cover transport errors and transient HTTP responses (5xx, 429); other non-2xx responses are returned immediately. Either way the error carries the response body (truncated to 1 KiB), which `reqwest`'s own `error_for_status` discards.
+Sends any `reqwest::RequestBuilder`, retrying with exponential backoff where that is safe (up to 3 attempts, 100ms base delay, 2s max, with jitter). Retries cover transport errors and transient HTTP responses (5xx, 429); other non-2xx responses are returned immediately. A `Retry-After` in seconds stretches the wait, up to 10s; a server asking for longer gets its error returned instead of waited out. A non-2xx error is a `query::HttpError` (status, URL, truncated body), so a caller can `downcast_ref` it to branch on the status. Either way the error carries the response body (truncated to 1 KiB), which `reqwest`'s own `error_for_status` discards.
 
 A request is sent exactly once when its method isn't idempotent (POST, PATCH) — a 5xx can arrive after the write committed, so retrying a create would duplicate it — or when its body can't be replayed.
 
@@ -76,10 +74,10 @@ Prompt construction and cleanup of the reply stay with the caller — those are 
 
 | Feature | Adds |
 |---------|------|
-| *(default)* | Logging, Lambda init helper |
+| *(default)* | Logging |
 | `query` | HTTP client, HTTP GET with retry, file-based cache |
 | `cli` | Shared clap verbosity argument |
 | `aws` | Shared AWS SDK configuration |
 | `bedrock` | Bedrock Converse client (implies `aws`) |
 | `tls` | `rustls` crypto provider installation |
-| `lambda` | Lambda entry point (implies `tls`) |
+| `lambda` | Lambda entry point, with JSON-capable logging (implies `tls`) |

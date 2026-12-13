@@ -1,26 +1,33 @@
 //! Entry-point helper for AWS Lambda binaries.
 
-use crate::{Verbosity, set_up_logger};
-
-#[cfg(feature = "lambda")]
+use crate::{RUSTC_VERSION, Verbosity};
 use lambda_runtime::{LambdaEvent, service_fn};
-#[cfg(feature = "lambda")]
+use log::info;
 use serde::{Serialize, de::DeserializeOwned};
-#[cfg(feature = "lambda")]
+use std::env;
 use std::future::Future;
+use tracing_subscriber::EnvFilter;
 
 /// Runs `handler` as a Lambda function until the runtime shuts down.
 ///
 /// Replaces the `main` that each Lambda binary wrote by hand. Before serving,
 /// it installs the `rustls` crypto provider (see
-/// [`crate::tls::install_default_provider`]) and sets up logging — once at cold
-/// start, rather than on every invocation, which is where the hand-written
-/// versions disagreed with each other.
+/// [`crate::tls::install_default_provider`]) and sets up logging, once at cold
+/// start.
+///
+/// Logging goes through `tracing` rather than [`crate::set_up_logger`], so
+/// that each line carries the invocation's `requestId` from the span the
+/// runtime opens around it. `log` records — which is what application code
+/// emits — are forwarded into it. When the function's log format is JSON
+/// (Lambda's advanced logging controls), lines are JSON objects whose top-level
+/// `level` lets Lambda filter them; otherwise they are plain text. Either way
+/// the level applies to `app_name`, `calling_module`, and this crate, with
+/// everything else capped at `Warn`, as with `set_up_logger`. `RUST_LOG`, if
+/// set, replaces that filter entirely.
 ///
 /// # Errors
 ///
-/// Returns an error if logging setup fails or the Lambda runtime does.
-#[cfg(feature = "lambda")]
+/// Returns an error if the Lambda runtime does.
 pub async fn run<T, R, F, Fut>(
     app_name: &'static str,
     calling_module: &'static str,
@@ -34,27 +41,51 @@ where
     Fut: Future<Output = Result<R, lambda_runtime::Error>>,
 {
     crate::tls::install_default_provider();
-    set_up_logger(app_name, calling_module, verbosity)?;
+    init_logging(app_name, calling_module, verbosity.into());
+
+    info!("rustc version: {RUSTC_VERSION}");
 
     lambda_runtime::run(service_fn(handler)).await
 }
 
-/// Prepares a Lambda invocation: currently just logging setup.
-///
-/// Call this once at the top of `main`, before `lambda_runtime::run`. It is
-/// `async` and returns a `Result` because Lambda initialization has needed both
-/// before and may again — the handful of binaries that call it are easier to
-/// leave as-is than to churn every time this crate's needs change.
-pub async fn init(
-    app_name: &'static str,
-    calling_module: &'static str,
-    verbosity: impl Into<Verbosity>,
-) -> anyhow::Result<()> {
-    set_up_logger(app_name, calling_module, verbosity)
+fn init_logging(app_name: &str, calling_module: &str, verbosity: Verbosity) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(filter_directives(app_name, calling_module, verbosity)));
+
+    // CloudWatch stamps every line itself.
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .without_time();
+
+    // `try_init` rather than `init`: a second call (a test, say) is a no-op
+    // rather than a panic. It also installs the `log` -> `tracing` bridge.
+    let _ = if is_json(env::var("AWS_LAMBDA_LOG_FORMAT").ok().as_deref()) {
+        builder.json().flatten_event(true).try_init()
+    } else {
+        builder.try_init()
+    };
+}
+
+fn is_json(log_format: Option<&str>) -> bool {
+    log_format.is_some_and(|f| f.eq_ignore_ascii_case("json"))
+}
+
+fn filter_directives(app_name: &str, calling_module: &str, verbosity: Verbosity) -> String {
+    let level = match verbosity {
+        Verbosity::Trace => "trace",
+        Verbosity::Debug => "debug",
+        Verbosity::Info => "info",
+    };
+
+    // The runtime opens the span carrying `requestId` at `Info`; under the
+    // `warn` cap it would be disabled and no line would carry the request ID.
+    format!(
+        "warn,lambda_runtime::layers::trace=info,{app_name}={level},{calling_module}={level},{}={level}",
+        env!("CARGO_CRATE_NAME")
+    )
 }
 
 #[cfg(test)]
-#[cfg(feature = "lambda")]
 mod tests {
     use super::*;
     use lambda_runtime::LambdaEvent;
@@ -79,5 +110,52 @@ mod tests {
         }
 
         let _future = run("app", module_path!(), 2, handler);
+    }
+
+    #[test]
+    fn test_run_accepts_a_closure_over_shared_state() {
+        async fn handler(
+            state: &str,
+            _event: LambdaEvent<Value>,
+        ) -> Result<Value, lambda_runtime::Error> {
+            Ok(json!({ "state": state }))
+        }
+
+        let state = String::from("built once");
+        let _future = run("app", module_path!(), false, |event| handler(&state, event));
+    }
+
+    #[test]
+    fn test_filter_applies_the_level_to_the_app_and_caps_the_rest() {
+        assert_eq!(
+            filter_directives("app", "lambda", Verbosity::Info),
+            "warn,lambda_runtime::layers::trace=info,app=info,lambda=info,jluszcz_rust_utils=info"
+        );
+    }
+
+    #[test]
+    fn test_filter_follows_verbosity() {
+        assert!(filter_directives("app", "lambda", Verbosity::Trace).contains("app=trace"));
+    }
+
+    #[test]
+    fn test_filter_directives_parse() {
+        // A malformed directive is dropped silently by EnvFilter::new, which
+        // would quietly turn logging off for the app.
+        let directives = filter_directives("app", "lambda", Verbosity::Debug);
+
+        assert!(EnvFilter::try_new(&directives).is_ok(), "{directives}");
+    }
+
+    #[test]
+    fn test_json_format_is_case_insensitive() {
+        assert!(is_json(Some("JSON")));
+        assert!(is_json(Some("json")));
+    }
+
+    #[test]
+    fn test_text_is_the_default_format() {
+        assert!(!is_json(None));
+        assert!(!is_json(Some("Text")));
     }
 }

@@ -12,7 +12,11 @@ use std::env;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
+
+/// Distinguishes concurrent writes within one process, which share a PID.
+static PARTIAL_WRITE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`try_cached_query`] should consult and populate the on-disk cache.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -58,7 +62,7 @@ pub fn dated_cache_path(name: &str) -> PathBuf {
 pub async fn try_cached_query<F>(
     mode: CacheMode,
     cache_path: &Path,
-    query: impl Fn() -> F,
+    query: impl FnOnce() -> F,
 ) -> Result<String>
 where
     F: Future<Output = Result<String>>,
@@ -84,7 +88,7 @@ where
 pub async fn try_cached_query_json<T, F>(
     mode: CacheMode,
     cache_path: &Path,
-    query: impl Fn() -> F,
+    query: impl FnOnce() -> F,
 ) -> Result<T>
 where
     T: DeserializeOwned,
@@ -115,9 +119,28 @@ async fn try_write_cache(mode: CacheMode, cache_path: &Path, response: &str) -> 
     if mode.is_enabled() {
         debug!("Writing response to cache file: {cache_path:?}");
 
-        fs::write(cache_path, response)
-            .await
-            .with_context(|| format!("Failed to write cache file: {cache_path:?}"))?;
+        // Written beside the target and renamed into place: a reader, or a
+        // process killed mid-write, never sees a truncated file, which would
+        // otherwise fail to parse until the date rolls over.
+        let mut partial = cache_path.as_os_str().to_owned();
+        partial.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            PARTIAL_WRITE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let partial = PathBuf::from(partial);
+
+        let written = match fs::write(&partial, response).await {
+            Ok(()) => fs::rename(&partial, cache_path)
+                .await
+                .with_context(|| format!("Failed to move cache file into place: {cache_path:?}")),
+            Err(e) => Err(e).with_context(|| format!("Failed to write cache file: {partial:?}")),
+        };
+
+        if written.is_err() {
+            let _ = fs::remove_file(&partial).await;
+        }
+        written?;
     }
 
     Ok(())
@@ -190,6 +213,41 @@ mod tests {
 
         assert_eq!(cached, "fresh");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_try_cached_query_leaves_no_partial_file_behind() {
+        let path = test_cache_path("partial");
+        let _ = std::fs::remove_file(&path);
+
+        try_cached_query(CacheMode::Enabled, &path, || async {
+            Ok("data".to_string())
+        })
+        .await
+        .unwrap();
+
+        let stem = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let leftovers: Vec<_> = std::fs::read_dir(env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&stem) && name.ends_with(".tmp"))
+            .collect();
+
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_try_cached_query_accepts_a_closure_that_moves_its_capture() {
+        let path = test_cache_path("fn_once");
+        let owned = "moved".to_string();
+
+        // Consuming `owned` makes this closure FnOnce only.
+        let result = try_cached_query(CacheMode::Disabled, &path, move || async move { Ok(owned) })
+            .await
+            .unwrap();
+
+        assert_eq!(result, "moved");
     }
 
     #[tokio::test]
