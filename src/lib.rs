@@ -8,8 +8,6 @@ use anyhow::Result;
 use chrono::Utc;
 use log::{LevelFilter, info};
 
-pub mod lambda;
-
 #[cfg(feature = "aws")]
 pub mod aws;
 
@@ -18,6 +16,9 @@ pub mod bedrock;
 
 #[cfg(feature = "cli")]
 pub mod cli;
+
+#[cfg(feature = "lambda")]
+pub mod lambda;
 
 #[cfg(feature = "query")]
 pub mod query;

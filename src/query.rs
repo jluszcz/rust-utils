@@ -1,9 +1,10 @@
 //! HTTP query helpers: a shared client, retries with exponential backoff, and
 //! typed JSON responses.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use backon::{ExponentialBuilder, Retryable};
 use log::trace;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -16,6 +17,12 @@ static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 /// carry a typical API error payload, bounded so a server that returns an HTML
 /// page doesn't dump it into the logs.
 const MAX_ERROR_BODY_LEN: usize = 1024;
+
+/// The most time [`send`] spends waiting, across all its retries, once a server
+/// sends `Retry-After`. A server asking for more won't be ready within a
+/// request's useful life — a Lambda's timeout, a person at a prompt — so the
+/// error is returned rather than slept on.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 /// Returns a shared singleton [`reqwest::Client`] configured for API requests.
 ///
@@ -43,23 +50,65 @@ pub fn http_client() -> Result<&'static Client> {
 /// recovered from the error afterwards.
 #[derive(Debug)]
 enum QueryError {
-    Transient(anyhow::Error),
+    Transient {
+        error: anyhow::Error,
+        /// The server's `Retry-After`, when it sent one in delta-seconds form.
+        retry_after: Option<Duration>,
+    },
     Permanent(anyhow::Error),
 }
 
 impl QueryError {
+    fn transient(error: anyhow::Error) -> Self {
+        Self::Transient {
+            error,
+            retry_after: None,
+        }
+    }
+
     fn is_transient(&self) -> bool {
-        matches!(self, Self::Transient(_))
+        matches!(self, Self::Transient { .. })
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Transient { retry_after, .. } => *retry_after,
+            Self::Permanent(_) => None,
+        }
     }
 }
 
 impl From<QueryError> for anyhow::Error {
     fn from(value: QueryError) -> Self {
         match value {
-            QueryError::Transient(e) | QueryError::Permanent(e) => e,
+            QueryError::Transient { error, .. } | QueryError::Permanent(error) => error,
         }
     }
 }
+
+/// A non-2xx response, as the error [`send`] returns for it.
+///
+/// Reach it with `anyhow::Error::downcast_ref::<HttpError>()` to branch on the
+/// status — a 409 that means "already created", say — instead of matching on
+/// the message text.
+#[derive(Debug)]
+pub struct HttpError {
+    /// The response's status.
+    pub status: StatusCode,
+    /// The URL the request went to, without its query string, which can hold
+    /// an API key.
+    pub url: reqwest::Url,
+    /// The response body, truncated to a bounded length.
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {} from {}: {}", self.status, self.url, self.body)
+    }
+}
+
+impl std::error::Error for HttpError {}
 
 fn is_transient_status(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
@@ -81,6 +130,38 @@ fn truncate_body(mut body: String) -> String {
     body
 }
 
+/// `Retry-After` in its delta-seconds form. The HTTP-date form is ignored, and
+/// the ordinary backoff applies instead: the APIs this crate talks to send
+/// seconds.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+
+    Some(Duration::from_secs(seconds))
+}
+
+/// The wait before the next attempt: the backoff's, stretched to the server's
+/// `Retry-After` when it asked for longer, or `None` to stop — when the backoff
+/// is exhausted, or when the wait would take the total already `waited` past
+/// [`MAX_RETRY_AFTER`]. The budget is cumulative because each retry can be
+/// answered with another `Retry-After`.
+fn next_delay(error: &QueryError, backoff: Option<Duration>, waited: Duration) -> Option<Duration> {
+    let backoff = backoff?;
+
+    match error.retry_after() {
+        None => Some(backoff),
+        Some(wait) => {
+            let delay = wait.max(backoff);
+            (waited + delay <= MAX_RETRY_AFTER).then_some(delay)
+        }
+    }
+}
+
 fn backoff() -> ExponentialBuilder {
     ExponentialBuilder::new()
         .with_min_delay(Duration::from_millis(100))
@@ -99,12 +180,13 @@ async fn check_status(response: Response) -> Result<Response, QueryError> {
         return Ok(response);
     }
 
-    let url = response.url().clone();
+    let url = redacted(response.url().clone());
+    let retry_after = parse_retry_after(response.headers());
     let body = truncate_body(response.text().await.unwrap_or_default());
-    let error = anyhow!("HTTP {status} from {url}: {body}");
+    let error = anyhow::Error::new(HttpError { status, url, body });
 
     if is_transient_status(status) {
-        Err(QueryError::Transient(error))
+        Err(QueryError::Transient { error, retry_after })
     } else {
         Err(QueryError::Permanent(error))
     }
@@ -113,12 +195,21 @@ async fn check_status(response: Response) -> Result<Response, QueryError> {
 async fn send_once(request: RequestBuilder) -> Result<Response, QueryError> {
     // A transport error means the request never got a verdict, so it's always
     // worth another attempt.
-    let response = request
-        .send()
-        .await
-        .map_err(|e| QueryError::Transient(e.into()))?;
+    let response = request.send().await.map_err(|mut e| {
+        if let Some(url) = e.url_mut() {
+            url.set_query(None);
+        }
+        QueryError::transient(e.into())
+    })?;
 
     check_status(response).await
+}
+
+/// The URL without its query string. Errors get logged, and some APIs take
+/// their key as a query parameter (AccuWeather's `apikey`).
+fn redacted(mut url: reqwest::Url) -> reqwest::Url {
+    url.set_query(None);
+    url
 }
 
 /// Whether re-sending a request with this method is safe.
@@ -137,9 +228,11 @@ fn is_idempotent(method: &Method) -> bool {
 /// [`http_client`].
 ///
 /// Retries up to 3 times with 100ms base delay, 2s max delay, and jitter, and
-/// cover transport errors and transient HTTP responses (5xx, 429). Other
-/// non-2xx responses are returned immediately. Either way the error carries the
-/// response body, truncated to a bounded length.
+/// cover transport errors and transient HTTP responses (5xx, 429). A
+/// `Retry-After` in seconds stretches the wait to match, up to 10s across all
+/// retries; a server asking for longer gets its error returned instead. Other
+/// non-2xx responses are returned immediately. Either way the error carries the response body,
+/// truncated to a bounded length.
 ///
 /// A request is sent exactly once, with no retry, when either:
 ///
@@ -163,6 +256,7 @@ pub async fn send(request: RequestBuilder) -> Result<Response> {
         return Ok(send_once(request).await?);
     }
 
+    let mut waited = Duration::ZERO;
     let response = (|| async {
         let attempt = request
             .try_clone()
@@ -171,6 +265,11 @@ pub async fn send(request: RequestBuilder) -> Result<Response> {
     })
     .retry(backoff())
     .when(QueryError::is_transient)
+    .adjust(|error, backoff| {
+        let delay = next_delay(error, backoff, waited)?;
+        waited += delay;
+        Some(delay)
+    })
     .await?;
 
     Ok(response)
@@ -226,6 +325,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::anyhow;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -234,8 +334,17 @@ mod tests {
     /// Serves one canned response per connection, counting how many requests
     /// arrived — which is how the retry behavior is actually observable.
     fn serve(status_line: &str, body: &str) -> (String, Arc<AtomicUsize>) {
+        serve_with_headers(status_line, "", body)
+    }
+
+    /// [`serve`], with `headers` (each ending in `\r\n`) added to the response.
+    fn serve_with_headers(
+        status_line: &str,
+        headers: &str,
+        body: &str,
+    ) -> (String, Arc<AtomicUsize>) {
         let response = format!(
-            "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
 
@@ -269,6 +378,44 @@ mod tests {
         assert!(message.contains("404"), "{message}");
         assert!(message.contains("no such widget"), "{message}");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_send_error_exposes_the_status() {
+        let (url, _) = serve("409 Conflict", "already exists");
+
+        let error = send(http_client().unwrap().get(&url))
+            .await
+            .expect_err("409 should be an error");
+
+        let http = error.downcast_ref::<HttpError>().expect("an HttpError");
+        assert_eq!(http.status, StatusCode::CONFLICT);
+        assert_eq!(http.body, "already exists");
+    }
+
+    #[tokio::test]
+    async fn test_send_error_omits_the_query_string() {
+        let (url, _) = serve("403 Forbidden", "bad key");
+
+        let error = send(http_client().unwrap().get(format!("{url}?apikey=SECRET")))
+            .await
+            .expect_err("403 should be an error");
+
+        assert!(!format!("{error:#}").contains("SECRET"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn test_transport_error_omits_the_query_string() {
+        // Nothing listens on port 1, so the connection is refused.
+        let error = send(
+            http_client()
+                .unwrap()
+                .get("http://127.0.0.1:1/?apikey=SECRET"),
+        )
+        .await
+        .expect_err("nothing should be listening");
+
+        assert!(!format!("{error:#}").contains("SECRET"), "{error:#}");
     }
 
     #[tokio::test]
@@ -365,6 +512,128 @@ mod tests {
         // which doesn't say *which* URL was wrong.
         let message = format!("{error:#}");
         assert!(message.contains("not a url"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_send_honors_a_short_retry_after() {
+        let (url, requests) =
+            serve_with_headers("429 Too Many Requests", "Retry-After: 0\r\n", "slow down");
+
+        let _ = send(http_client().unwrap().get(&url)).await;
+
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn test_send_gives_up_on_a_long_retry_after() {
+        let (url, requests) =
+            serve_with_headers("503 Service Unavailable", "Retry-After: 120\r\n", "down");
+
+        let error = send(http_client().unwrap().get(&url))
+            .await
+            .expect_err("should give up");
+
+        // Waiting two minutes would outlast any caller here; the error, with
+        // the server's explanation, is more useful.
+        assert!(format!("{error}").contains("503"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    fn transient_after(retry_after: Option<Duration>) -> QueryError {
+        QueryError::Transient {
+            error: anyhow!("HTTP 429"),
+            retry_after,
+        }
+    }
+
+    #[test]
+    fn test_next_delay_keeps_the_backoff_without_retry_after() {
+        let backoff = Some(Duration::from_millis(100));
+
+        assert_eq!(
+            next_delay(&transient_after(None), backoff, Duration::ZERO),
+            backoff
+        );
+    }
+
+    #[test]
+    fn test_next_delay_stretches_to_retry_after() {
+        let delay = next_delay(
+            &transient_after(Some(Duration::from_secs(3))),
+            Some(Duration::from_millis(100)),
+            Duration::ZERO,
+        );
+
+        assert_eq!(delay, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn test_next_delay_never_shortens_the_backoff() {
+        let backoff = Some(Duration::from_secs(1));
+
+        assert_eq!(
+            next_delay(
+                &transient_after(Some(Duration::ZERO)),
+                backoff,
+                Duration::ZERO
+            ),
+            backoff
+        );
+    }
+
+    #[test]
+    fn test_next_delay_stops_when_the_backoff_is_exhausted() {
+        assert_eq!(
+            next_delay(
+                &transient_after(Some(Duration::from_secs(1))),
+                None,
+                Duration::ZERO
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_next_delay_stops_when_retry_after_exceeds_the_budget() {
+        assert_eq!(
+            next_delay(
+                &transient_after(Some(Duration::from_secs(120))),
+                Some(Duration::from_millis(100)),
+                Duration::ZERO,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_next_delay_counts_earlier_waits_against_the_budget() {
+        let error = transient_after(Some(Duration::from_secs(6)));
+        let backoff = Some(Duration::from_millis(100));
+
+        assert_eq!(
+            next_delay(&error, backoff, Duration::ZERO),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(next_delay(&error, backoff, Duration::from_secs(6)), None);
+    }
+
+    #[test]
+    fn test_parse_retry_after_reads_seconds() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "7".parse().unwrap());
+
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn test_parse_retry_after_ignores_an_http_date() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            RETRY_AFTER,
+            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+        );
+
+        assert_eq!(parse_retry_after(&headers), None);
     }
 
     #[test]

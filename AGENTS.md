@@ -20,8 +20,7 @@ aarch64-unknown-linux-musl` first, then pass `--target aarch64-unknown-linux-mus
 - `#![warn(missing_docs)]` plus `-D warnings` means **every new public item needs a doc comment or the build
   fails**. This is deliberate: the sibling repos' authors read rustdoc rather than the source.
 - Document the *why* a caller can't infer: `set_up_logger` caps dependencies at `Warn` so verbosity doesn't bury the
-  application's own output; `lambda::init` is `async` and fallible for future headroom rather than present need.
-  `cache.rs` and `query.rs` are the template.
+  application's own output. `cache.rs` and `query.rs` are the template.
 
 ## Dependency Versioning
 
