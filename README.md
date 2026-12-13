@@ -66,7 +66,7 @@ Loads the ambient AWS configuration with `BehaviorVersion::latest()` and a stand
 
 ### Bedrock text generation (`bedrock::BedrockClient`) — feature `bedrock`
 
-Sends a single-turn prompt through the Bedrock Converse API and returns the model's reply verbatim. The model is `bedrock::DEFAULT_MODEL_ID` unless `BEDROCK_MODEL_ID` overrides it.
+Sends a single-turn prompt through the Bedrock Converse API and returns the model's reply verbatim. The model is `BEDROCK_MODEL_ID`, which `lambda-utils` sets on every Lambda with Bedrock; when it's unset, as on a developer's machine, the client reads the account's shared model from the `/bedrock/model-id` SSM parameter. If neither is available, every call fails, which callers treat like any other Bedrock failure.
 
 Prompt construction and cleanup of the reply stay with the caller — those are the parts that differ per application. Construct with `from_env`, or `from_env_if_credentialed` to get `None` rather than per-call failures on a machine without AWS credentials. `generate_with_timeout` bounds the call for callers on a deadline of their own.
 
@@ -82,7 +82,7 @@ Reads a secret by environment-variable name: the variable itself when set (a loc
 | `query` | HTTP client, HTTP GET with retry, file-based cache |
 | `cli` | Shared clap verbosity argument |
 | `aws` | Shared AWS SDK configuration |
-| `bedrock` | Bedrock Converse client (implies `aws`) |
+| `bedrock` | Bedrock Converse client (implies `aws` and `ssm`) |
 | `ssm` | SSM Parameter Store secrets (implies `aws`) |
 | `tls` | `rustls` crypto provider installation |
 | `lambda` | Lambda entry point, with JSON-capable logging (implies `tls`) |

@@ -2,6 +2,7 @@
 //! Terraform module's `secrets` input.
 
 use anyhow::{Context, Result, bail};
+use aws_config::SdkConfig;
 use aws_sdk_ssm::Client;
 
 /// Suffix of the environment variable that names a secret's parameter.
@@ -65,20 +66,24 @@ pub async fn secret(var: &str) -> Result<String> {
     match source(var, |v| std::env::var(v).ok())? {
         Source::Value(value) => Ok(value),
         Source::Parameter(parameter) => {
-            let client = Client::new(&crate::aws::config(None).await);
-            let value = client
-                .get_parameter()
-                .name(&parameter)
-                .with_decryption(true)
-                .send()
-                .await
-                .with_context(|| format!("Failed to read SSM parameter {parameter}"))?
-                .parameter
-                .and_then(|p| p.value)
-                .with_context(|| format!("SSM parameter {parameter} has no value"))?;
+            let value = parameter_value(&crate::aws::config(None).await, &parameter).await?;
             check_set(&parameter, value)
         }
     }
+}
+
+/// Reads SSM parameter `name`, decrypting it if it is a `SecureString`.
+pub(crate) async fn parameter_value(config: &SdkConfig, name: &str) -> Result<String> {
+    Client::new(config)
+        .get_parameter()
+        .name(name)
+        .with_decryption(true)
+        .send()
+        .await
+        .with_context(|| format!("Failed to read SSM parameter {name}"))?
+        .parameter
+        .and_then(|p| p.value)
+        .with_context(|| format!("SSM parameter {name} has no value"))
 }
 
 #[cfg(test)]
