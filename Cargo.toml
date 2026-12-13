@@ -15,6 +15,7 @@ query = ["dep:backon", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"
 cli = ["dep:clap"]
 aws = ["dep:aws-config"]
 bedrock = ["aws", "dep:aws-sdk-bedrockruntime", "tokio/time"]
+ssm = ["aws", "dep:aws-sdk-ssm"]
 tls = ["dep:rustls"]
 lambda = ["tls", "dep:lambda_runtime", "dep:serde"]
 
@@ -28,6 +29,7 @@ aws-config = { version = "1", features = ["behavior-version-latest"], optional =
 # (rustls 0.21 / rustls-webpki 0.101) that nothing here uses and that no longer receives
 # security fixes. `default-https-client` is the modern rustls 0.23 path the SDK actually calls.
 aws-sdk-bedrockruntime = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"], optional = true }
+aws-sdk-ssm = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"], optional = true }
 backon  = { version = "1",    optional = true }
 clap    = { version = "4",    features = ["derive"], optional = true }
 lambda_runtime = { version = "1", optional = true }
