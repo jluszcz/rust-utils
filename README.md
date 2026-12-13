@@ -72,6 +72,10 @@ Sends a single-turn prompt through the Bedrock Converse API and returns the mode
 
 Prompt construction and cleanup of the reply stay with the caller — those are the parts that differ per application. Construct with `from_env`, or `from_env_if_credentialed` to get `None` rather than per-call failures on a machine without AWS credentials. `generate_with_timeout` bounds the call for callers on a deadline of their own.
 
+### Secrets (`ssm::secret`) — feature `ssm`
+
+Reads a secret by environment-variable name: the variable itself when set (a local run), otherwise the SecureString parameter named by `<NAME>_PARAMETER`, which the [`lambda-utils`](https://github.com/jluszcz/lambda-utils) module's `secrets` input provisions and sets. That keeps the value out of the Lambda configuration and Terraform state. Refuses the module's `UNSET:` placeholder, so a parameter that was never set fails at cold start naming itself. One round trip per call: read once per container, not per invocation.
+
 ## Features
 
 | Feature | Adds |
@@ -81,5 +85,6 @@ Prompt construction and cleanup of the reply stay with the caller — those are 
 | `cli` | Shared clap verbosity argument |
 | `aws` | Shared AWS SDK configuration |
 | `bedrock` | Bedrock Converse client (implies `aws`) |
+| `ssm` | SSM Parameter Store secrets (implies `aws`) |
 | `tls` | `rustls` crypto provider installation |
 | `lambda` | Lambda entry point (implies `tls`) |

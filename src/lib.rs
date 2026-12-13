@@ -25,6 +25,9 @@ pub mod query;
 #[cfg(feature = "query")]
 pub mod cache;
 
+#[cfg(feature = "ssm")]
+pub mod ssm;
+
 #[cfg(feature = "tls")]
 pub mod tls;
 
