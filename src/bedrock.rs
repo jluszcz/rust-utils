@@ -10,23 +10,35 @@ use aws_config::SdkConfig;
 use aws_sdk_bedrockruntime::Client;
 use aws_sdk_bedrockruntime::config::ProvideCredentials;
 use aws_sdk_bedrockruntime::types::{ContentBlock, ConversationRole, ConverseOutput, Message};
-use log::debug;
+use log::{debug, warn};
 use std::env;
 use std::future::Future;
 use std::time::Duration;
 
-/// Model used when [`MODEL_ID_VAR`] is unset.
-pub const DEFAULT_MODEL_ID: &str = "us.anthropic.claude-haiku-5-5";
-
-/// Environment variable overriding [`DEFAULT_MODEL_ID`], so a model can be
-/// swapped per deployment without a rebuild.
+/// Environment variable naming the model to invoke. The `lambda-utils`
+/// Terraform module sets it on every function with Bedrock, so a deployed
+/// Lambda never reads [`MODEL_ID_PARAMETER`] itself.
 pub const MODEL_ID_VAR: &str = "BEDROCK_MODEL_ID";
+
+/// SSM parameter holding the account's shared model, read when
+/// [`MODEL_ID_VAR`] is unset, as on a developer's machine.
+///
+/// Created by the AmazonWebServices repo and read by `lambda-utils` too, so the
+/// model is chosen in one place. Rename it in all three or none.
+pub const MODEL_ID_PARAMETER: &str = "/bedrock/model-id";
+
+/// Bound on reading [`MODEL_ID_PARAMETER`]. Construction isn't covered by
+/// [`BedrockClient::generate_with_timeout`]'s budget, and without credentials
+/// the SDK's credential chain alone can take seconds to give up.
+const MODEL_ID_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A Bedrock Converse client bound to one model.
 #[derive(Debug, Clone)]
 pub struct BedrockClient {
     client: Client,
-    model_id: String,
+    /// `None` when no model could be resolved; every call then fails, which
+    /// callers already handle by falling back to their non-AI path.
+    model_id: Option<String>,
 }
 
 impl BedrockClient {
@@ -34,10 +46,13 @@ impl BedrockClient {
     ///
     /// Credential and connectivity problems surface later as per-call errors,
     /// which suits callers that already fall back to a non-AI path when
-    /// generation fails. Callers that would rather not construct the client at
-    /// all want [`from_env_if_credentialed`](Self::from_env_if_credentialed).
+    /// generation fails. Without [`MODEL_ID_VAR`], construction reads
+    /// [`MODEL_ID_PARAMETER`] first, bounded by a short timeout so a host
+    /// without credentials or network isn't held up for long. Callers that
+    /// would rather not construct the client at all want
+    /// [`from_env_if_credentialed`](Self::from_env_if_credentialed).
     pub async fn from_env() -> Self {
-        Self::new(&aws::config(None).await)
+        Self::new(&aws::config(None).await).await
     }
 
     /// [`from_env`](Self::from_env), but `None` when AWS credentials aren't
@@ -53,25 +68,43 @@ impl BedrockClient {
             return None;
         }
 
-        Some(Self::new(&config))
+        Some(Self::new(&config).await)
     }
 
     /// Builds a client from an already-loaded [`SdkConfig`].
-    pub fn new(config: &SdkConfig) -> Self {
+    ///
+    /// The model is [`MODEL_ID_VAR`] when set, and otherwise read from
+    /// [`MODEL_ID_PARAMETER`] with `config`'s credentials and region. Failing
+    /// that, the client is still built, and every call reports why.
+    pub async fn new(config: &SdkConfig) -> Self {
+        let model_id = resolve_model_id(env::var(MODEL_ID_VAR).ok(), || async {
+            tokio::time::timeout(
+                MODEL_ID_READ_TIMEOUT,
+                crate::ssm::parameter_value(config, MODEL_ID_PARAMETER),
+            )
+            .await
+            .map_err(|_| anyhow!("timed out after {MODEL_ID_READ_TIMEOUT:?}"))?
+        })
+        .await;
+
         Self {
             client: Client::new(config),
-            model_id: resolve_model_id(env::var(MODEL_ID_VAR).ok()),
+            model_id,
         }
     }
 
-    /// The model this client sends to.
-    pub fn model_id(&self) -> &str {
-        &self.model_id
+    /// The model this client sends to, or `None` when none could be resolved.
+    pub fn model_id(&self) -> Option<&str> {
+        self.model_id.as_deref()
     }
 
     /// Sends `prompt` as a single user turn and returns the model's reply
     /// verbatim — untrimmed, so callers own the cleanup.
     pub async fn generate(&self, prompt: &str) -> Result<String> {
+        let model_id = self.model_id.as_deref().ok_or_else(|| {
+            anyhow!("No Bedrock model: {MODEL_ID_VAR} is unset and {MODEL_ID_PARAMETER} couldn't be read")
+        })?;
+
         let message = Message::builder()
             .role(ConversationRole::User)
             .content(ContentBlock::Text(prompt.to_string()))
@@ -80,7 +113,7 @@ impl BedrockClient {
         let response = self
             .client
             .converse()
-            .model_id(&self.model_id)
+            .model_id(model_id)
             .messages(message)
             .send()
             .await?;
@@ -120,8 +153,42 @@ async fn is_credentialed(config: &SdkConfig) -> bool {
     true
 }
 
-fn resolve_model_id(override_id: Option<String>) -> String {
-    override_id.unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned())
+/// `override_id` if set, else whatever `shared` reads; `shared` isn't called
+/// when there's an override, so a deployed Lambda makes no SSM request.
+///
+/// Both are trimmed, and a blank one counts as unset: Bedrock would reject it
+/// with a validation error that doesn't say where the ID came from.
+async fn resolve_model_id<F, Fut>(override_id: Option<String>, shared: F) -> Option<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    if let Some(model_id) = override_id.as_deref().and_then(non_blank) {
+        return Some(model_id);
+    }
+
+    match shared().await {
+        Ok(model_id) => {
+            let model_id = non_blank(&model_id);
+            if model_id.is_none() {
+                warn!(
+                    "No Bedrock model: {MODEL_ID_VAR} is unset and {MODEL_ID_PARAMETER} is blank"
+                );
+            }
+            model_id
+        }
+        Err(e) => {
+            warn!(
+                "No Bedrock model: {MODEL_ID_VAR} is unset and {MODEL_ID_PARAMETER} couldn't be read: {e:#}"
+            );
+            None
+        }
+    }
+}
+
+fn non_blank(model_id: &str) -> Option<String> {
+    let model_id = model_id.trim();
+    (!model_id.is_empty()).then(|| model_id.to_owned())
 }
 
 /// The first text block of the reply.
@@ -164,17 +231,54 @@ mod tests {
         ConverseOutput::Message(message.build().expect("message builds"))
     }
 
-    #[test]
-    fn test_resolve_model_id_defaults() {
-        assert_eq!(resolve_model_id(None), DEFAULT_MODEL_ID);
+    #[tokio::test]
+    async fn test_resolve_model_id_prefers_the_override_without_reading_the_shared_one() {
+        let model_id = resolve_model_id(Some("anthropic.claude".to_string()), || async {
+            panic!("the shared model must not be read when overridden")
+        })
+        .await;
+
+        assert_eq!(model_id.as_deref(), Some("anthropic.claude"));
     }
 
-    #[test]
-    fn test_resolve_model_id_honors_override() {
-        assert_eq!(
-            resolve_model_id(Some("anthropic.claude".to_string())),
-            "anthropic.claude"
-        );
+    #[tokio::test]
+    async fn test_resolve_model_id_falls_back_to_the_shared_model() {
+        let model_id =
+            resolve_model_id(None, || async { Ok("us.anthropic.shared".to_string()) }).await;
+
+        assert_eq!(model_id.as_deref(), Some("us.anthropic.shared"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_model_id_treats_a_blank_override_as_unset() {
+        let model_id = resolve_model_id(Some(" ".to_string()), || async {
+            Ok("us.anthropic.shared".to_string())
+        })
+        .await;
+
+        assert_eq!(model_id.as_deref(), Some("us.anthropic.shared"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_model_id_trims_the_shared_model() {
+        let model_id =
+            resolve_model_id(None, || async { Ok("us.anthropic.shared\n".to_string()) }).await;
+
+        assert_eq!(model_id.as_deref(), Some("us.anthropic.shared"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_model_id_is_none_when_the_shared_model_is_blank() {
+        let model_id = resolve_model_id(None, || async { Ok(String::new()) }).await;
+
+        assert_eq!(model_id, None);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_model_id_is_none_when_the_shared_model_is_unreadable() {
+        let model_id = resolve_model_id(None, || async { Err(anyhow!("access denied")) }).await;
+
+        assert_eq!(model_id, None);
     }
 
     #[test]
