@@ -95,7 +95,8 @@ impl From<QueryError> for anyhow::Error {
 pub struct HttpError {
     /// The response's status.
     pub status: StatusCode,
-    /// The URL the request went to.
+    /// The URL the request went to, without its query string, which can hold
+    /// an API key.
     pub url: reqwest::Url,
     /// The response body, truncated to a bounded length.
     pub body: String,
@@ -179,7 +180,7 @@ async fn check_status(response: Response) -> Result<Response, QueryError> {
         return Ok(response);
     }
 
-    let url = response.url().clone();
+    let url = redacted(response.url().clone());
     let retry_after = parse_retry_after(response.headers());
     let body = truncate_body(response.text().await.unwrap_or_default());
     let error = anyhow::Error::new(HttpError { status, url, body });
@@ -194,12 +195,21 @@ async fn check_status(response: Response) -> Result<Response, QueryError> {
 async fn send_once(request: RequestBuilder) -> Result<Response, QueryError> {
     // A transport error means the request never got a verdict, so it's always
     // worth another attempt.
-    let response = request
-        .send()
-        .await
-        .map_err(|e| QueryError::transient(e.into()))?;
+    let response = request.send().await.map_err(|mut e| {
+        if let Some(url) = e.url_mut() {
+            url.set_query(None);
+        }
+        QueryError::transient(e.into())
+    })?;
 
     check_status(response).await
+}
+
+/// The URL without its query string. Errors get logged, and some APIs take
+/// their key as a query parameter (AccuWeather's `apikey`).
+fn redacted(mut url: reqwest::Url) -> reqwest::Url {
+    url.set_query(None);
+    url
 }
 
 /// Whether re-sending a request with this method is safe.
@@ -381,6 +391,31 @@ mod tests {
         let http = error.downcast_ref::<HttpError>().expect("an HttpError");
         assert_eq!(http.status, StatusCode::CONFLICT);
         assert_eq!(http.body, "already exists");
+    }
+
+    #[tokio::test]
+    async fn test_send_error_omits_the_query_string() {
+        let (url, _) = serve("403 Forbidden", "bad key");
+
+        let error = send(http_client().unwrap().get(format!("{url}?apikey=SECRET")))
+            .await
+            .expect_err("403 should be an error");
+
+        assert!(!format!("{error:#}").contains("SECRET"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn test_transport_error_omits_the_query_string() {
+        // Nothing listens on port 1, so the connection is refused.
+        let error = send(
+            http_client()
+                .unwrap()
+                .get("http://127.0.0.1:1/?apikey=SECRET"),
+        )
+        .await
+        .expect_err("nothing should be listening");
+
+        assert!(!format!("{error:#}").contains("SECRET"), "{error:#}");
     }
 
     #[tokio::test]
