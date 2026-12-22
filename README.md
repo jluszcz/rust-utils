@@ -16,7 +16,7 @@ Configures structured logging via `fern` with UTC timestamps in the format `YYYY
 
 ### Lambda entry point (`lambda::run`) — feature `lambda`
 
-Replaces the `main` each Lambda binary writes by hand: installs the `rustls` crypto provider, sets up logging once at cold start, and serves the handler until the runtime shuts down. The handler is any `Fn(LambdaEvent<T>) -> Future<Output = Result<R, lambda_runtime::Error>>` with `T: DeserializeOwned` and `R: Serialize`, including a closure that borrows state built once in `main` (`|event| handler(&state, event)`).
+Replaces the `main` each Lambda binary writes by hand: installs the `rustls` crypto provider, sets up logging once at cold start, and serves the handler until the runtime shuts down. The handler is any `Fn(LambdaEvent<T>) -> Future<Output = Result<R, lambda_runtime::Error>>` with `T: DeserializeOwned` and `R: Serialize`. A handler that shares state between invocations wants `lambda::run_with_state`.
 
 Logging goes through `tracing` instead of `set_up_logger`, so each line carries the invocation's `requestId`; `log` records are forwarded into it, so application code keeps using `log`. Lines are JSON (with top-level `level` and `message`, which Lambda's log-level filtering reads) when the function's log format is JSON, and plain text otherwise. Levels follow `set_up_logger`: the app at the given verbosity, dependencies at `Warn`. A non-empty `RUST_LOG` replaces that filter.
 
@@ -27,9 +27,24 @@ async fn main() -> Result<(), lambda_runtime::Error> {
 }
 ```
 
+### Lambda entry point with shared state (`lambda::run_with_state`) — feature `lambda`
+
+`lambda::run` for a handler that shares state built once per container, such as clients, configuration and secrets. `init` is an async function returning `anyhow::Result<S>`, called with TLS and logging already set up and before the first event is accepted; the handler takes `&S` ahead of the event.
+
+```rust,ignore
+#[tokio::main]
+async fn main() -> Result<(), lambda_runtime::Error> {
+    lambda::run_with_state(APP_NAME, module_path!(), false, State::from_env, handler).await
+}
+
+async fn handler(state: &State, event: LambdaEvent<Value>) -> Result<Value, lambda_runtime::Error> { /* ... */ }
+```
+
+A failed `init` is logged with its cause chain and ends the process, which fails Lambda's init phase; Lambda starts the process again for the next invocation. So a function that is misconfigured fails every invocation, whatever its event, and any successful invocation, such as the deploy workflow's smoke test, proves the state was built. The init phase is limited to 10 seconds, after which Lambda starts over under the function's own timeout, so keep anything optional or slow behind a `tokio::sync::OnceCell` in the state.
+
 ### TLS provider (`tls::install_default_provider`) — feature `tls`
 
-Installs `aws-lc-rs` as the process-wide `rustls` crypto provider, which otherwise fails on the first HTTPS request rather than at build time. Idempotent. `lambda::run` calls it (the `lambda` feature implies `tls`); binaries that aren't Lambdas call it at the top of `main`.
+Installs `aws-lc-rs` as the process-wide `rustls` crypto provider, which otherwise fails on the first HTTPS request rather than at build time. Idempotent. The Lambda entry points call it (the `lambda` feature implies `tls`); binaries that aren't Lambdas call it at the top of `main`.
 
 ### HTTP client (`query::http_client`) — feature `query`
 

@@ -8,8 +8,8 @@
 /// TLS work removes that failure mode.
 ///
 /// Safe to call repeatedly and from anywhere: if a provider is already
-/// installed, this leaves it alone. [`crate::lambda::run`] calls it for you;
-/// other binaries should call it themselves at the top of `main`.
+/// installed, this leaves it alone. The entry points in [`crate::lambda`] call
+/// it for you; other binaries should call it themselves at the top of `main`.
 pub fn install_default_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
