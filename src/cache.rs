@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use log::debug;
+use log::{debug, warn};
 use serde::de::DeserializeOwned;
 use std::env;
 use std::future::Future;
@@ -59,6 +59,9 @@ pub fn dated_cache_path(name: &str) -> PathBuf {
 /// writes the result to `cache_path`, and returns it.
 ///
 /// When `mode` is [`CacheMode::Disabled`] the cache is bypassed entirely — no read or write occurs.
+///
+/// A failed cache write is logged and the response still returned: the caller has
+/// the data it asked for, and the only cost is that the next call queries again.
 pub async fn try_cached_query<F>(
     mode: CacheMode,
     cache_path: &Path,
@@ -71,7 +74,7 @@ where
         Some(cached) => Ok(cached),
         None => {
             let response = query().await?;
-            try_write_cache(mode, cache_path, &response).await?;
+            write_cache_or_warn(mode, cache_path, &response).await;
             Ok(response)
         }
     }
@@ -81,6 +84,9 @@ where
 ///
 /// The cache still holds the raw response text, not `T` — so a change to `T`
 /// doesn't invalidate cache files, and the cached bytes stay readable.
+///
+/// A response is parsed before it is cached, so one that isn't valid JSON for `T`
+/// is an error for this call only and the next call queries again.
 ///
 /// A cache file containing malformed JSON produces an error rather than a fresh
 /// query. Delete the file to recover; the date-stamped paths from
@@ -94,10 +100,18 @@ where
     T: DeserializeOwned,
     F: Future<Output = Result<String>>,
 {
-    let response = try_cached_query(mode, cache_path, query).await?;
+    if let Some(cached) = try_cached(mode, cache_path).await? {
+        return serde_json::from_str(&cached)
+            .with_context(|| format!("Failed to parse JSON for cache entry: {cache_path:?}"));
+    }
 
-    serde_json::from_str(&response)
-        .with_context(|| format!("Failed to parse JSON for cache entry: {cache_path:?}"))
+    let response = query().await?;
+    let parsed = serde_json::from_str(&response).with_context(|| {
+        format!("Failed to parse JSON response, not caching it as: {cache_path:?}")
+    })?;
+    write_cache_or_warn(mode, cache_path, &response).await;
+
+    Ok(parsed)
 }
 
 async fn try_cached(mode: CacheMode, cache_path: &Path) -> Result<Option<String>> {
@@ -112,6 +126,12 @@ async fn try_cached(mode: CacheMode, cache_path: &Path) -> Result<Option<String>
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("Failed to read cache file: {cache_path:?}")),
+    }
+}
+
+async fn write_cache_or_warn(mode: CacheMode, cache_path: &Path, response: &str) {
+    if let Err(e) = try_write_cache(mode, cache_path, response).await {
+        warn!("Continuing without caching the response: {e:#}");
     }
 }
 
@@ -290,6 +310,41 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_try_cached_query_returns_the_response_when_the_cache_write_fails() {
+        let path = test_cache_path("missing_dir").join("entry.json");
+
+        let result = try_cached_query(CacheMode::Enabled, &path, || async {
+            Ok("fresh".to_string())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result, "fresh");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_try_cached_query_json_does_not_cache_a_malformed_response() {
+        let path = test_cache_path("json_malformed_response");
+        let _ = std::fs::remove_file(&path);
+
+        let malformed = try_cached_query_json::<Holder, _>(CacheMode::Enabled, &path, || async {
+            Ok("<html>".to_string())
+        })
+        .await;
+        assert!(malformed.is_err());
+
+        let recovered: Holder = try_cached_query_json(CacheMode::Enabled, &path, || async {
+            Ok(r#"{"value":7}"#.to_string())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(recovered.value, 7);
         let _ = std::fs::remove_file(&path);
     }
 
