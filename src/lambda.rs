@@ -1,8 +1,9 @@
 //! Entry-point helper for AWS Lambda binaries.
 
 use crate::{RUSTC_VERSION, Verbosity};
+use anyhow::Result;
 use lambda_runtime::{LambdaEvent, service_fn};
-use log::info;
+use log::{error, info};
 use serde::{Serialize, de::DeserializeOwned};
 use std::env;
 use std::future::Future;
@@ -25,6 +26,8 @@ use tracing_subscriber::EnvFilter;
 /// everything else capped at `Warn`, as with `set_up_logger`. `RUST_LOG`, if
 /// set and non-empty, replaces that filter entirely.
 ///
+/// A handler that shares state between invocations wants [`run_with_state`].
+///
 /// # Errors
 ///
 /// Returns an error if the Lambda runtime does.
@@ -40,12 +43,64 @@ where
     F: Fn(LambdaEvent<T>) -> Fut,
     Fut: Future<Output = Result<R, lambda_runtime::Error>>,
 {
-    crate::tls::install_default_provider();
-    init_logging(app_name, calling_module, verbosity.into());
-
-    info!("rustc version: {RUSTC_VERSION}");
+    prepare(app_name, calling_module, verbosity.into());
 
     lambda_runtime::run(service_fn(handler)).await
+}
+
+/// [`run`], for a `handler` that shares state built once per container.
+///
+/// `init` builds the state after TLS and logging are set up, so it can make
+/// HTTPS requests and log, and before the first event is accepted. `handler`
+/// then borrows the state on every invocation.
+///
+/// If `init` fails, the error is logged with its cause chain and returned, so a
+/// `main` that returns it exits and Lambda's init phase fails. Lambda runs the
+/// whole process again for the next invocation. A transient failure at cold
+/// start therefore gets a second attempt before any invocation fails, and a
+/// lasting one, such as a missing setting, fails every invocation, whatever its
+/// event, which the function's errors alarm sees.
+///
+/// Lambda limits its init phase to 10 seconds, and starts over under the
+/// function's own timeout when `init` overruns that. Build only what every
+/// invocation needs; keep anything optional or slow behind a
+/// `tokio::sync::OnceCell` in the state.
+///
+/// # Errors
+///
+/// Returns an error if `init` or the Lambda runtime does.
+pub async fn run_with_state<S, T, R>(
+    app_name: &'static str,
+    calling_module: &'static str,
+    verbosity: impl Into<Verbosity>,
+    init: impl AsyncFnOnce() -> Result<S>,
+    handler: impl AsyncFn(&S, LambdaEvent<T>) -> Result<R, lambda_runtime::Error>,
+) -> Result<(), lambda_runtime::Error>
+where
+    T: DeserializeOwned,
+    R: Serialize,
+{
+    prepare(app_name, calling_module, verbosity.into());
+
+    let state = init()
+        .await
+        .inspect_err(|e| error!("{}", init_failure(e)))?;
+
+    lambda_runtime::run(service_fn(|event| handler(&state, event))).await
+}
+
+/// What every entry point does before anything that needs TLS or logging.
+fn prepare(app_name: &str, calling_module: &str, verbosity: Verbosity) {
+    crate::tls::install_default_provider();
+    init_logging(app_name, calling_module, verbosity);
+
+    info!("rustc version: {RUSTC_VERSION}");
+}
+
+/// The alternate form prints the whole cause chain; the plain one stops at the
+/// outermost context, which rarely says what went wrong.
+fn init_failure(error: &anyhow::Error) -> String {
+    format!("Lambda init failed: {error:#}")
 }
 
 fn init_logging(app_name: &str, calling_module: &str, verbosity: Verbosity) {
@@ -96,6 +151,7 @@ fn filter_directives(app_name: &str, calling_module: &str, verbosity: Verbosity)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Context, anyhow};
     use lambda_runtime::LambdaEvent;
     use serde_json::{Value, json};
 
@@ -131,6 +187,94 @@ mod tests {
 
         let state = String::from("built once");
         let _future = run("app", module_path!(), false, |event| handler(&state, event));
+    }
+
+    #[test]
+    fn test_run_with_state_accepts_a_handler_borrowing_the_state() {
+        struct State {
+            name: String,
+        }
+
+        impl State {
+            async fn from_env() -> Result<Self> {
+                Ok(Self {
+                    name: String::from("built once"),
+                })
+            }
+        }
+
+        async fn handler(
+            state: &State,
+            _event: LambdaEvent<Value>,
+        ) -> Result<Value, lambda_runtime::Error> {
+            Ok(json!({ "state": state.name }))
+        }
+
+        let _future = run_with_state("app", module_path!(), false, State::from_env, handler);
+    }
+
+    // Awaiting is safe in the tests below: a failed init returns before the
+    // runtime API is polled.
+
+    #[tokio::test]
+    async fn test_run_with_state_returns_the_init_error_without_serving() {
+        async fn init() -> Result<()> {
+            Err(anyhow!("parameter not found").context("Failed to read the key"))
+        }
+
+        async fn handler(
+            _state: &(),
+            _event: LambdaEvent<Value>,
+        ) -> Result<Value, lambda_runtime::Error> {
+            unreachable!("must not serve without state")
+        }
+
+        let err = run_with_state("app", module_path!(), false, init, handler)
+            .await
+            .expect_err("init failed");
+
+        assert_eq!(err.to_string(), "Failed to read the key");
+        assert_eq!(
+            err.source().map(ToString::to_string).as_deref(),
+            Some("parameter not found")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_with_state_sets_up_tls_and_logging_before_init() {
+        let mut ready = None;
+
+        let init = async || -> Result<()> {
+            ready = Some((
+                rustls::crypto::CryptoProvider::get_default().is_some(),
+                log::log_enabled!(target: "app", log::Level::Error),
+            ));
+            Err(anyhow!("stop before serving"))
+        };
+
+        let _ = run_with_state(
+            "app",
+            module_path!(),
+            false,
+            init,
+            async |_state: &(), _event: LambdaEvent<Value>| Ok(json!({})),
+        )
+        .await;
+
+        assert_eq!(ready, Some((true, true)));
+    }
+
+    #[test]
+    fn test_init_failure_carries_the_whole_cause_chain() {
+        let error = Err::<(), _>(anyhow!("connection refused"))
+            .context("Failed to read SSM parameter /app/KEY")
+            .context("KEY is unavailable")
+            .unwrap_err();
+
+        assert_eq!(
+            init_failure(&error),
+            "Lambda init failed: KEY is unavailable: Failed to read SSM parameter /app/KEY: connection refused"
+        );
     }
 
     #[test]
