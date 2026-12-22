@@ -53,8 +53,8 @@ A request is sent exactly once when its method isn't idempotent (POST, PATCH) �
 Two helpers for a simple cache-aside pattern backed by the filesystem:
 
 - **`dated_cache_path(name)`** — Returns a path in the system temp directory of the form `$TMPDIR/<name>.YYYYMMDD.json`. The date-stamped filename naturally expires the cache each calendar day.
-- **`try_cached_query(mode, cache_path, query)`** — Returns cached content if the file exists; otherwise calls the async `query` closure, writes the result to `cache_path`, and returns it. Pass `CacheMode::Disabled` to bypass the cache entirely.
-- **`try_cached_query_json(mode, cache_path, query)`** — The same, deserialized into a caller-supplied type. The cache still stores the raw text, so changing the type doesn't invalidate existing cache files.
+- **`try_cached_query(mode, cache_path, query)`** — Returns cached content if the file exists; otherwise calls the async `query` closure, writes the result to `cache_path`, and returns it. A failed write is logged, not returned as an error. Pass `CacheMode::Disabled` to bypass the cache entirely.
+- **`try_cached_query_json(mode, cache_path, query)`** — The same, deserialized into a caller-supplied type. A response that doesn't parse is an error and is not cached. The cache still stores the raw text, so changing the type doesn't invalidate existing cache files.
 
 ### Verbosity flag (`cli::VerbosityArgs`) — feature `cli`
 
