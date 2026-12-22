@@ -14,9 +14,9 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// environment or profile — pass `None` to accept the ambient one, which is
 /// what a Lambda, or any host with ambient credentials, wants.
 ///
-/// The retry policy is the reason to prefer this over building a
-/// `ConfigLoader` directly: the SDK applies none unless asked, so every caller
-/// that skipped it was one throttled request away from a hard failure.
+/// The policy matches the SDK's default, but setting it in code means
+/// `AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE` and the matching profile settings have
+/// no effect.
 pub async fn config(region: Option<String>) -> SdkConfig {
     config_with_max_attempts(region, DEFAULT_MAX_ATTEMPTS).await
 }

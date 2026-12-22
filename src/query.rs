@@ -227,7 +227,7 @@ fn is_idempotent(method: &Method) -> bool {
 /// the shared client's connection pool if the request was built from
 /// [`http_client`].
 ///
-/// Retries up to 3 times with 100ms base delay, 2s max delay, and jitter, and
+/// Retries up to 3 times with 100ms base delay, 2s max delay, and jitter, to
 /// cover transport errors and transient HTTP responses (5xx, 429). A
 /// `Retry-After` in seconds stretches the wait to match, up to 10s across all
 /// retries; a server asking for longer gets its error returned instead. Other

@@ -55,7 +55,7 @@ Returns a shared singleton `reqwest::Client` configured with:
 
 ### Request with retry (`query::send`) — feature `query`
 
-Sends any `reqwest::RequestBuilder`, retrying with exponential backoff where that is safe (up to 3 attempts, 100ms base delay, 2s max, with jitter). Retries cover transport errors and transient HTTP responses (5xx, 429); other non-2xx responses are returned immediately. A `Retry-After` in seconds stretches the wait, up to 10s across all retries; a server asking for longer gets its error returned instead of waited out. A non-2xx error is a `query::HttpError` (status, URL without its query string, truncated body), so a caller can `downcast_ref` it to branch on the status. Either way the error carries the response body (truncated to 1 KiB), which `reqwest`'s own `error_for_status` discards.
+Sends any `reqwest::RequestBuilder`, retrying with exponential backoff where that is safe (up to 3 retries, so 4 attempts, 100ms base delay, 2s max, with jitter). Retries cover transport errors and transient HTTP responses (5xx, 429); other non-2xx responses are returned immediately. A `Retry-After` in seconds stretches the wait, up to 10s across all retries; a server asking for longer gets its error returned instead of waited out. A non-2xx error is a `query::HttpError` (status, URL without its query string, truncated body), so a caller can `downcast_ref` it to branch on the status. Either way the error carries the response body (truncated to 1 KiB), which `reqwest`'s own `error_for_status` discards.
 
 A request is sent exactly once when its method isn't idempotent (POST, PATCH) — a 5xx can arrive after the write committed, so retrying a create would duplicate it — or when its body can't be replayed.
 
@@ -77,7 +77,7 @@ A flattenable clap argument providing the repeatable `-v` flag, converting into 
 
 ### AWS configuration (`aws::config`) — feature `aws`
 
-Loads the ambient AWS configuration with `BehaviorVersion::latest()` and a standard retry policy (3 attempts; `aws::config_with_max_attempts` raises it for long batch work). Takes an optional region override, for CLIs that accept `--region`; pass `None` to accept the ambient one, as in a Lambda or any other environment with configured credentials. The SDK applies no retries unless asked, which is the reason to route configuration through here.
+Loads the ambient AWS configuration with `BehaviorVersion::latest()` and the standard retry policy fixed at 3 attempts, the SDK's own default (`aws::config_with_max_attempts` raises it for long batch work). Takes an optional region override, for CLIs that accept `--region`; pass `None` to accept the ambient one, as in a Lambda or any other environment with configured credentials. Because the policy is set in code, `AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE` and the matching profile settings have no effect.
 
 ### Bedrock text generation (`bedrock::BedrockClient`) — feature `bedrock`
 
