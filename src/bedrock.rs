@@ -80,7 +80,7 @@ impl BedrockClient {
         let model_id = resolve_model_id(env::var(MODEL_ID_VAR).ok(), || async {
             tokio::time::timeout(
                 MODEL_ID_READ_TIMEOUT,
-                crate::ssm::parameter_value(config, MODEL_ID_PARAMETER),
+                crate::ssm::parameter_value(&aws_sdk_ssm::Client::new(config), MODEL_ID_PARAMETER),
             )
             .await
             .map_err(|_| anyhow!("timed out after {MODEL_ID_READ_TIMEOUT:?}"))?

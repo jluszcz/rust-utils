@@ -15,7 +15,7 @@ query = ["dep:backon", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"
 cli = ["dep:clap"]
 aws = ["dep:aws-config"]
 bedrock = ["aws", "ssm", "dep:aws-sdk-bedrockruntime", "tokio/time"]
-ssm = ["aws", "dep:aws-sdk-ssm"]
+ssm = ["aws", "dep:aws-sdk-ssm", "tokio/sync"]
 tls = ["dep:rustls"]
 lambda = ["tls", "dep:lambda_runtime", "dep:serde", "dep:tracing-subscriber"]
 
@@ -47,4 +47,4 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 # bedrock tests; already in the tree transitively via aws-config.
 aws-credential-types = { version = "1", features = ["test-util"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
