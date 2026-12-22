@@ -2,8 +2,16 @@
 //! Terraform module's `secrets` input.
 
 use anyhow::{Context, Result, bail};
-use aws_config::SdkConfig;
 use aws_sdk_ssm::Client;
+use tokio::sync::OnceCell;
+
+/// Shared by every [`secret`] lookup.
+///
+/// It may outlive the tokio runtime that first used it: a runtime closes its
+/// pooled connections when it is dropped, and the client then opens new ones.
+/// A runtime that is kept but no longer polled leaves them looking usable, so
+/// a lookup from another runtime stalls for seconds before the SDK retries.
+static CLIENT: OnceCell<Client> = OnceCell::const_new();
 
 /// Suffix of the environment variable that names a secret's parameter.
 ///
@@ -55,8 +63,10 @@ fn check_set(parameter: &str, value: String) -> Result<String> {
 /// `lambda-utils` gets it, so the value appears in neither the function's
 /// configuration nor Terraform state.
 ///
-/// Each call is a network round trip. A Lambda that serves more than one
-/// invocation per container should read secrets once, at cold start.
+/// Each call that reads a parameter is a network round trip; only the AWS
+/// configuration and client are shared between calls. A Lambda that serves
+/// more than one invocation per container should read secrets once, at cold
+/// start.
 ///
 /// # Errors
 ///
@@ -66,15 +76,21 @@ pub async fn secret(var: &str) -> Result<String> {
     match source(var, |v| std::env::var(v).ok())? {
         Source::Value(value) => Ok(value),
         Source::Parameter(parameter) => {
-            let value = parameter_value(&crate::aws::config(None).await, &parameter).await?;
+            let value = parameter_value(client().await, &parameter).await?;
             check_set(&parameter, value)
         }
     }
 }
 
+async fn client() -> &'static Client {
+    CLIENT
+        .get_or_init(|| async { Client::new(&crate::aws::config(None).await) })
+        .await
+}
+
 /// Reads SSM parameter `name`, decrypting it if it is a `SecureString`.
-pub(crate) async fn parameter_value(config: &SdkConfig, name: &str) -> Result<String> {
-    Client::new(config)
+pub(crate) async fn parameter_value(client: &Client, name: &str) -> Result<String> {
+    client
         .get_parameter()
         .name(name)
         .with_decryption(true)
@@ -89,7 +105,12 @@ pub(crate) async fn parameter_value(config: &SdkConfig, name: &str) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_sdk_ssm::config::retry::RetryConfig;
+    use aws_sdk_ssm::config::{BehaviorVersion, Credentials, Region};
     use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
 
     fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let vars: HashMap<String, String> = vars
@@ -158,5 +179,68 @@ mod tests {
             check_set("/app/KEY", "secret".to_string()).unwrap(),
             "secret"
         );
+    }
+
+    /// Serves `body` to every request, keeping connections open so the client
+    /// pools them.
+    fn serve(body: &str) -> String {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let response = response.clone();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while let Ok(n @ 1..) = stream.read(&mut chunk) {
+                        request.extend_from_slice(&chunk[..n]);
+                        // The JSON body is the only part that ends in a brace.
+                        if request.ends_with(b"}") {
+                            request.clear();
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                    }
+                });
+            }
+        });
+
+        url
+    }
+
+    #[test]
+    fn test_client_outlives_the_runtime_that_first_used_it() {
+        // Without retries, a request sent on a dead connection is a failure.
+        let client = Client::from_conf(
+            aws_sdk_ssm::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::for_tests())
+                .retry_config(RetryConfig::disabled())
+                .endpoint_url(serve(r#"{"Parameter":{"Value":"secret"}}"#))
+                .build(),
+        );
+
+        for _ in 0..2 {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime builds");
+
+            let value = runtime.block_on(async {
+                let value = parameter_value(&client, "/app/KEY").await;
+                // Lets the connection return to the pool before the runtime is dropped.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                value
+            });
+
+            assert_eq!(value.unwrap(), "secret");
+        }
     }
 }
